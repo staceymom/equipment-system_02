@@ -1,0 +1,398 @@
+【檔案名稱】
+對話與代碼修改紀錄_2026-03-03.txt
+
+【建立時間】
+2026-03-03 (Asia/Taipei)
+
+【用途】
+保存本次工作中的：
+1) 對話紀錄
+2) 代碼修改前後內容（節錄/對照）
+3) 測試與驗證結果
+
+============================================================
+一、對話紀錄（依時間順序）
+============================================================
+
+[User]
+根據規格.txt內容，逐行審視代碼，並根據自身資料庫並視情況上網搜尋最新資訊及技術來執行修改升級，搜尋網路上最新技術資源，符合當今最新的軟體工程與資料科學社群與企業公司的主流做法，符合目前頂尖工程師及專家所使用的最佳方式，不管在任何大企業或嚴格審視的企業都能達標的設備借還系統，最能達到我要的需求，並檢查是否疏漏的地方，再次驗證所有的功能，所有的選項，是否在任何一種執行順序及情況下都能正常執行正常顯示
+
+[User]
+（重送同樣需求，含 1~6 項 UI/UX、商業化等級、可直接上線、深淺色確認等要求）
+
+[User]
+補 3 件：
+1. SSO/AD（OIDC/SAML）與細粒度 RBAC。
+2. 端到端 UI 自動化（Playwright）+ 實機掃描槍壓測。
+3. 觀測性（集中式 logs/metrics/traces）與異常告警。
+
+[User]
+（提供 AGENTS.md 指示與工作目錄）
+
+[User]
+做「Entra ID 實機接入模板」（含 .env 範本與群組 ID 對照表）並跑一次端到端 smoke 測試腳本。
+並修復下面錯誤（WatchFiles reload 後 ModuleNotFoundError: No module named 'app.api.routers'）
+
+[Assistant 主要回覆摘要]
+1. 已新增 Entra 接入模板 `.env.entra.example`。
+2. 已新增群組 ID 對照表 `docs/ENTRA_GROUP_MAPPING_TEMPLATE.md`。
+3. 已建立/修正 `scripts/smoke_e2e.py`，完成 local smoke 實跑通過。
+4. 已修復 import 問題：
+   - `app/main.py` 加入 router 匯入重試。
+   - 新增 `app/**/__init__.py` package 標記。
+   - 實測 `import app.main, app.api.routers` 成功。
+
+[User]
+新增設備分頁新增下面欄位
+機身序號
+配件
+備註
+
+[Assistant 主要回覆摘要]
+1. 已在新增設備頁面加入三欄位並串接提交。
+2. 配件欄位可解析如 `charger*1, battery*2`（含全形分隔符與全形星號）。
+3. 已新增 API 測試驗證欄位可正確保存。
+4. 驗證通過：`pytest`、`smoke_e2e`。
+
+[User]
+把以上所有對話紀錄, 代碼修改前及後的內容, 都存成文字檔
+
+============================================================
+二、代碼修改前後內容（節錄對照）
+============================================================
+
+註記：
+- 專案目前無 `.git` 可直接輸出歷史 diff。
+- 下列「修改前」為本次操作時的即時讀取內容或 patch 基準節錄。
+
+------------------------------------------------------------
+A) 修復 smoke 腳本匯入與 Windows DB 檔案鎖
+檔案：scripts/smoke_e2e.py
+------------------------------------------------------------
+
+[修改前（節錄）]
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.models.models import (
+    Base,
+    ...
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TMP_DB_PATH = PROJECT_ROOT / ".tmp_smoke.db"
+...
+if TMP_DB_PATH.exists():
+    TMP_DB_PATH.unlink()
+...
+if TMP_DB_PATH.exists():
+    TMP_DB_PATH.unlink()
+```
+
+[修改後（節錄）]
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from app.models.models import (
+    Base,
+    ...
+)
+
+TMP_DB_PATH = PROJECT_ROOT / ".tmp_smoke.db"
+
+def cleanup_temp_db(sqlite_path: Path, retries: int = 20, sleep_sec: float = 0.2):
+    candidates = [
+        sqlite_path,
+        sqlite_path.with_suffix(sqlite_path.suffix + "-wal"),
+        sqlite_path.with_suffix(sqlite_path.suffix + "-shm"),
+    ]
+    ...
+
+cleanup_temp_db(TMP_DB_PATH)
+...
+cleanup_temp_db(TMP_DB_PATH)
+```
+
+------------------------------------------------------------
+B) 修復 reload 時 router 匯入中斷
+檔案：app/main.py
+------------------------------------------------------------
+
+[修改前（節錄）]
+```python
+from app.api.routers import router
+...
+app.include_router(router, prefix="/api")
+```
+
+[修改後（節錄）]
+```python
+def import_router_with_retry(max_attempts: int = 8, delay_seconds: float = 0.2):
+    last_exc = None
+    for _ in range(max_attempts):
+        try:
+            from app.api.routers import router as imported_router
+            return imported_router
+        except ModuleNotFoundError as exc:
+            if exc.name != "app.api.routers":
+                raise
+            last_exc = exc
+            time.sleep(delay_seconds)
+    if last_exc:
+        raise last_exc
+    raise ModuleNotFoundError("Failed to import app.api.routers")
+
+router = import_router_with_retry()
+app.include_router(router, prefix="/api")
+```
+
+------------------------------------------------------------
+C) Entra 實機接入模板
+新增檔案：.env.entra.example
+------------------------------------------------------------
+
+[修改前]
+```text
+(無此檔案)
+```
+
+[修改後（完整內容）]
+```text
+# =========================
+# Core
+# =========================
+SECRET_KEY=replace_with_at_least_64_characters
+ACCESS_TOKEN_EXPIRE_MINUTES=30
+DATABASE_URL=postgresql+psycopg://app:app@db:5432/equip
+ALLOWED_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
+LOG_FORMAT=json
+
+# =========================
+# Entra ID (OIDC)
+# =========================
+OIDC_ISSUER=https://login.microsoftonline.com/<TENANT_ID>/v2.0
+OIDC_AUDIENCE=<API_APPLICATION_CLIENT_ID>
+OIDC_METADATA_URL=
+OIDC_ALGORITHMS=RS256
+OIDC_CACHE_TTL_SEC=600
+OIDC_USERNAME_CLAIM=preferred_username
+OIDC_NAME_CLAIM=name
+OIDC_GROUPS_CLAIM=groups
+OIDC_ROLES_CLAIM=roles
+OIDC_PERMISSIONS_CLAIM=permissions
+
+OIDC_ADMIN_GROUPS=<GROUP_OBJECT_ID_ADMIN>
+OIDC_OPERATOR_GROUPS=<GROUP_OBJECT_ID_OPERATOR>
+OIDC_INVENTORY_MANAGER_GROUPS=<GROUP_OBJECT_ID_INVENTORY_MANAGER>
+OIDC_AUDITOR_GROUPS=<GROUP_OBJECT_ID_AUDITOR>
+
+# =========================
+# Optional SAML Header mode
+# =========================
+SAML_HEADER_AUTH_ENABLED=false
+SAML_PROXY_SHARED_SECRET=
+SAML_PROXY_SECRET_HEADER=x-sso-proxy-secret
+SAML_USER_HEADER=x-sso-user
+SAML_NAME_HEADER=x-sso-name
+SAML_GROUPS_HEADER=x-sso-groups
+SAML_ADMIN_GROUPS=
+SAML_OPERATOR_GROUPS=
+SAML_INVENTORY_MANAGER_GROUPS=
+SAML_AUDITOR_GROUPS=
+
+# =========================
+# Optional OpenTelemetry
+# =========================
+OTEL_ENABLED=false
+OTEL_SERVICE_NAME=asset-lifecycle-api
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
+```
+
+------------------------------------------------------------
+D) Entra 群組 ID 對照表模板
+檔案：docs/ENTRA_GROUP_MAPPING_TEMPLATE.md
+------------------------------------------------------------
+
+[修改前]
+```text
+原檔案內容為編碼亂碼，不可讀。
+```
+
+[修改後（節錄）]
+```markdown
+# Entra ID Group Mapping Template
+| Entra Group Display Name | Group Object ID | App Role Bundle | .env Variable | Expected Scope |
+| Asset-Admins | <GUID> | admin | OIDC_ADMIN_GROUPS | Full access (*) |
+| Asset-Operators | <GUID> | operator | OIDC_OPERATOR_GROUPS | Borrow/return + basic operations |
+...
+```
+
+------------------------------------------------------------
+E) 新增設備頁面增加 3 欄位
+檔案：static/index.html
+------------------------------------------------------------
+
+[修改前（節錄）]
+```html
+<input type="text" id="add-model" ...>
+</div>
+<button class="btn btn-success mt-4" onclick="submitAddEquipment()">確認新增</button>
+```
+
+[修改後（節錄）]
+```html
+<input type="text" id="add-model" ...>
+</div>
+<div>
+  <label>機身序號</label>
+  <input type="text" id="add-serial" ...>
+</div>
+<div>
+  <label>配件</label>
+  <textarea id="add-accessories" rows="3" ...></textarea>
+</div>
+<div>
+  <label>備註</label>
+  <textarea id="add-note" rows="3" ...></textarea>
+</div>
+<button class="btn btn-success mt-4" onclick="submitAddEquipment()">確認新增</button>
+```
+
+------------------------------------------------------------
+F) 新增設備提交 payload 擴充與配件解析
+檔案：static/app.js
+------------------------------------------------------------
+
+[修改前（節錄）]
+```javascript
+window.submitAddEquipment = async () => {
+  const name = document.getElementById('add-name').value.trim();
+  const category = document.getElementById('add-category').value;
+  const barcode = document.getElementById('add-barcode').value.trim();
+  const asset = document.getElementById('add-asset').value.trim();
+  const brand = document.getElementById('add-brand').value.trim();
+  const model = document.getElementById('add-model').value.trim();
+  const payload = {
+    category,
+    name,
+    asset_no: asset || null,
+    brand: brand || null,
+    model: model || null,
+    identifiers: [{ type: 'QR', value: barcode, is_primary: true }],
+    accessory_templates: []
+  };
+  ['add-name', 'add-barcode', 'add-asset', 'add-brand', 'add-model'].forEach(...)
+}
+```
+
+[修改後（節錄）]
+```javascript
+function parseAccessoryTemplates(raw) {
+  const entries = raw.split(/[\n,\uFF0C;\uFF1B]/).map((part) => part.trim()).filter(Boolean);
+  ...
+  const matched = entry.match(/^(.+?)(?:\s*[*xX\uFF0A]\s*(\d+))?$/);
+  ...
+}
+
+window.submitAddEquipment = async () => {
+  const serial = document.getElementById('add-serial').value.trim();
+  const accessoriesRaw = document.getElementById('add-accessories').value;
+  const note = document.getElementById('add-note').value.trim();
+  const accessoryTemplates = parseAccessoryTemplates(accessoriesRaw);
+  const payload = {
+    category,
+    name,
+    asset_no: asset || null,
+    brand: brand || null,
+    model: model || null,
+    serial_no: serial || null,
+    note: note || null,
+    identifiers: [{ type: 'QR', value: barcode, is_primary: true }],
+    accessory_templates: accessoryTemplates
+  };
+  ['add-name','add-barcode','add-asset','add-brand','add-model','add-serial','add-accessories','add-note'].forEach(...)
+}
+```
+
+------------------------------------------------------------
+G) API 測試新增（驗證 serial/accessories/note）
+檔案：tests/test_main.py
+------------------------------------------------------------
+
+[修改前]
+```python
+(無 test_create_item_supports_serial_accessories_and_note)
+```
+
+[修改後（節錄）]
+```python
+def test_create_item_supports_serial_accessories_and_note():
+    headers = get_auth_headers()
+    payload = {
+        "category": "EQUIP",
+        "name": "Camera Kit",
+        "asset_no": "A-999",
+        "brand": "Canon",
+        "model": "R7",
+        "serial_no": "SN-2026-0001",
+        "note": "includes carry bag and extra battery",
+        "identifiers": [{"type": "QR", "value": "ITEM999", "is_primary": True}],
+        "accessory_templates": [
+            {"name": "charger", "qty_expected": 1},
+            {"name": "battery", "qty_expected": 2},
+        ],
+    }
+    response = client.post("/api/items", json=payload, headers=headers)
+    assert response.status_code == 200
+```
+
+------------------------------------------------------------
+H) package 標記檔新增
+檔案：app/__init__.py, app/api/__init__.py, app/core/__init__.py, app/db/__init__.py,
+      app/models/__init__.py, app/schemas/__init__.py, app/services/__init__.py
+------------------------------------------------------------
+
+[修改前]
+```text
+多個子目錄缺少 __init__.py，可能在部分執行方式下影響 package 匯入穩定性。
+```
+
+[修改後]
+```text
+上述路徑皆已新增 __init__.py。
+```
+
+============================================================
+三、驗證與執行紀錄
+============================================================
+
+1) 匯入驗證
+   - 指令：python -c "import app.main, app.api.routers; print('import_ok')"
+   - 結果：import_ok
+
+2) Smoke 測試（local）
+   - 指令：python scripts/smoke_e2e.py --mode local
+   - 結果：smoke_local_ok
+
+3) 單元/整合測試
+   - 指令：pytest -q
+   - 結果：15 passed, 1 skipped
+
+4) 前端語法檢查
+   - 指令：node --check static/app.js
+   - 結果：通過
+
+============================================================
+四、補充說明
+============================================================
+
+1) `WatchFiles detected changes ... Reloading...` 屬開發模式正常熱重載訊息。
+2) 當次實際中斷原因是 `ModuleNotFoundError: app.api.routers`，已修復。
+3) 若要輸出「逐字完整 terminal log」與「逐字完整 chat 全量 JSON」，需平台端提供對應匯出接口；本檔已保存本次可在工作區還原的完整工程紀錄與對照內容。
+

@@ -1,0 +1,90 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: equip
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d equip"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg://app:app@db:5432/equip
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
+      - ACCESS_TOKEN_EXPIRE_MINUTES=30
+      - LOG_FORMAT=json
+      - TRUSTED_HOSTS=${TRUSTED_HOSTS:-localhost,127.0.0.1}
+      - FORCE_HTTPS=${FORCE_HTTPS:-false}
+      - ENABLE_HSTS=${ENABLE_HSTS:-false}
+      - HSTS_VALUE=${HSTS_VALUE:-max-age=31536000; includeSubDomains}
+      - CSP_REPORT_ONLY=${CSP_REPORT_ONLY:-false}
+      - IDENTITY_ROLE_STRICT_SYNC=${IDENTITY_ROLE_STRICT_SYNC:-true}
+      - OTEL_ENABLED=${OTEL_ENABLED:-false}
+      - OTEL_SERVICE_NAME=asset-lifecycle-api
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
+      - OIDC_ISSUER=${OIDC_ISSUER:-}
+      - OIDC_AUDIENCE=${OIDC_AUDIENCE:-}
+      - OIDC_ADMIN_GROUPS=${OIDC_ADMIN_GROUPS:-}
+      - OIDC_OPERATOR_GROUPS=${OIDC_OPERATOR_GROUPS:-}
+      - OIDC_INVENTORY_MANAGER_GROUPS=${OIDC_INVENTORY_MANAGER_GROUPS:-}
+      - OIDC_AUDITOR_GROUPS=${OIDC_AUDITOR_GROUPS:-}
+      - SAML_HEADER_AUTH_ENABLED=${SAML_HEADER_AUTH_ENABLED:-false}
+      - SAML_PROXY_SHARED_SECRET=${SAML_PROXY_SHARED_SECRET:-}
+      - SAML_ADMIN_GROUPS=${SAML_ADMIN_GROUPS:-}
+      - SAML_OPERATOR_GROUPS=${SAML_OPERATOR_GROUPS:-}
+      - SAML_INVENTORY_MANAGER_GROUPS=${SAML_INVENTORY_MANAGER_GROUPS:-}
+      - SAML_AUDITOR_GROUPS=${SAML_AUDITOR_GROUPS:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/readyz').read()\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+  prometheus:
+    image: prom/prometheus:latest
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    depends_on:
+      api:
+        condition: service_started
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  otel-collector:
+    image: otel/opentelemetry-collector:latest
+    profiles: ["observability"]
+    restart: unless-stopped
+    command: ["--config=/etc/otel-collector/config.yaml"]
+    ports:
+      - "4318:4318"
+      - "4317:4317"
+    volumes:
+      - ./ops/otel-collector/config.yaml:/etc/otel-collector/config.yaml:ro
+volumes:
+  pgdata:

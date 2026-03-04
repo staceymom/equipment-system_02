@@ -1,0 +1,38 @@
+groups:
+  - name: asset_lifecycle_api_alerts
+    rules:
+      - alert: AssetLifecycleApiHighErrorRate
+        expr: |
+          (
+            sum(rate(asset_system_http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(asset_system_http_requests_total[5m])), 1)
+          ) > 0.01
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx 錯誤率偏高"
+          description: "最近 5 分鐘 5xx 錯誤率超過 1%，持續 10 分鐘。"
+
+      - alert: AssetLifecycleApiHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(asset_system_http_request_duration_seconds_bucket[5m])) by (le, path)
+          ) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API P95 延遲偏高"
+          description: "最近 5 分鐘 P95 延遲超過 1 秒，持續 10 分鐘。"
+
+      - alert: AssetLifecycleApiUnhandledExceptions
+        expr: increase(asset_system_unhandled_exceptions_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API 發生未處理例外"
+          description: "最近 10 分鐘出現未處理例外，請檢查日誌與追蹤。"

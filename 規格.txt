@@ -1,0 +1,1025 @@
+以下把你原本的 「資產庫存模組（Inventory Management）」 + 「借還交易核心模組（Transaction Core）」 兩個模組 合併成一個一致的核心域（Domain），並把資料模型、流程、並發安全（避免重複借出）、以及可稽核性一起升級。內容以 FastAPI + PostgreSQL + Web 前端（掃描槍＝鍵盤輸入） 的主流實作為基礎（已先做網路查證並附來源）。
+
+
+---
+
+0. 為什麼要合併：Inventory 與 Transaction 本質是同一件事
+
+
+
+Inventory（庫存） 管的是「資產當下狀態」
+
+Transaction（借還） 管的是「狀態如何被事件改變」
+把兩者分開會導致：狀態更新散落、歷史難追、並發容易出錯、報表必須推導（痛苦）。
+因此建議合併成：資產生命週期與交易模組（Asset Lifecycle & Transactions），用「狀態機 + 單據 + 稽核事件」一次解決。
+
+
+---
+
+1. 合併後的模組定義（你要的「兩個模組合併」）
+
+
+
+合併模組：資產生命週期與交易模組（Asset Lifecycle & Transactions）
+
+功能邊界（合併後一次包）：
+
+1. 資產主檔：設備/書籍/標本 CRUD、報廢、查詢
+
+
+2. 識別碼管理：QR / RFID 允許多碼、可換貼紙、可指定主要碼
+
+
+3. 配件清單與檢核：每次掃描/交易時提示，且能記錄缺件
+
+
+4. 單據（購物車 Session）：草稿(DRAFT)→入帳(POSTED)→作廢(VOID)
+
+
+5. 狀態流轉：在庫→借出→在庫；在庫→維修/遺失/報廢…
+
+
+6. 稽核事件（Audit / Event Log）：每次狀態變更都留下「誰、何時、對哪個物品、從什麼狀態到什麼狀態、備註/狀況」
+
+
+
+> 並發安全的關鍵：入帳時對 items 做 row-level lock（FOR UPDATE / FOR NO KEY UPDATE），避免同一物品被同時借出。PostgreSQL 對鎖定行為的定義與語意在官方文件中寫得很清楚。
+SQLAlchemy 2.x 對應做法是 with_for_update()。
+
+
+
+
+---
+
+2. 資料模型（升級版 Schema：仍然好懂，但更能長期維運）
+
+
+
+你原本 4 張表可以跑 MVP，但我建議做「最小必要拆分」，讓：多碼、配件、稽核、並發都能乾淨落地。
+
+2.1 Users（基本維持）
+
+role 建議受控（ENUM 或 lookup / check constraint）
+
+管理員登入後用短效 token/session（避免掃一次永久通行）
+
+2.2 Items（資產主檔：只放資產核心與當下狀態）
+
+保留欄位： name / category / asset_no / serial_no / location / note
+保留狀態： status、current_borrower_id（當下誰持有）
+
+2.3 ItemIdentifiers（取代 items.barcode：支援 QR/RFID 多碼）
+
+一個 item 可有多個 identifier（QR、RFID、舊貼紙）
+
+value 做 unique（全系統不能重複）
+
+type：QR / RFID / OTHER
+
+is_primary：主要掃描碼
+
+2.4 ItemAccessoryTemplates & ItemAccessoryChecks（配件從「提示」升級到「可記錄」）
+
+你原本 accessories JSON 只能提示，難記錄「這次缺了什麼」。
+建議：
+
+item_accessory_templates：資產「應附配件」定義（電池 x2、鏡頭蓋 x1）
+
+document_line_accessory_checks：交易當下的檢核結果（缺電池、缺充電器）
+
+2.5 Documents / DocumentLines（取代 Transactions / TransactionDetails）
+
+documents：單據頭（admin + user + 模式 + 狀態）
+
+document_lines：單據身（每個 item 一行、當下狀況/備註）
+
+2.6 ItemEvents（強烈建議新增：稽核/報表必備）
+
+每次入帳（POST）把每個 line 寫成 1 筆事件
+
+事件包含：from_status、to_status、from_holder、to_holder、admin_id、timestamp、condition、note
+這是「輕量事件紀錄」：比完整 Event Sourcing 輕很多，但足以滿足追溯與報表。Event sourcing 與 audit log 的差異可參考業界整理。
+
+
+---
+
+3. 狀態機（升級：把維修/遺失/報廢納入一致語意）
+
+
+
+建議 item.status 最少包含：
+
+IN_STOCK（在庫）
+
+CHECKED_OUT（借出）
+
+IN_REPAIR（維修中）
+
+LOST（遺失）
+
+SCRAPPED（報廢）
+
+推薦轉移：
+
+IN_STOCK → CHECKED_OUT（借出）
+
+CHECKED_OUT → IN_STOCK（歸還正常）
+
+CHECKED_OUT → IN_REPAIR（歸還損壞 / 送修）
+
+IN_STOCK → IN_REPAIR（在庫送修）
+
+ANY → LOST（遺失登記）
+
+ANY → SCRAPPED（報廢入帳）
+
+ENUM vs lookup table vs check constraint（你要長期維運就要先決策）
+
+主流討論結論很一致：
+
+ENUM：查詢乾淨、值嚴格，但「移除/改名」麻煩；適合值集合穩定的欄位
+
+lookup table：最彈性，但 join 多、估算可能較差
+
+check constraint：值少且永不改名時可行
+可參考 Cybertec 對三者取捨的結論整理。
+
+
+---
+
+4. 交易入帳的並發安全（避免「同物品同時借出」）
+
+
+
+建議共識做法
+
+在「確認借出/確認歸還」入帳 API 中：
+
+1. 以固定順序（ORDER BY item_id）鎖定所有 items row
+
+
+2. 檢查狀態是否允許
+
+
+3. 更新 items 與寫 documents/lines/events
+PostgreSQL 對 SELECT … FOR UPDATE / FOR NO KEY UPDATE 的 row lock 語意在官方文件中已明確描述。
+SQLAlchemy 用 with_for_update() 實作。
+
+
+
+> 若你想做「快速掃描大量 items，跳過被別人鎖住的 item」也可研究 SKIP LOCKED（SQLAlchemy 社群有討論）。
+但借還系統通常不建議跳過鎖住的物品，因為會造成現場人員困惑；更常見是直接提示「此物品正在被另一筆交易處理」。
+
+
+
+
+---
+
+5. 掃描槍前端互動（Web：穩定版做法）
+
+
+
+掃描槍多半是 keyboard wedge：等同鍵盤快速輸入，因此必須有 focus。
+建議：
+
+永遠維持一個「掃描輸入框」自動 focus（onBlur 立刻拉回）
+
+以「輸入速度」區分掃描 vs 人工打字（社群常見做法）
+
+
+---
+
+✅ 完整的「優化升級版 SRS」（可直接交付開發）
+
+下面是把你原文直接「合併 + 改名 + 升級後」的一份完整版本（你可以直接貼給工程師照做）。
+
+
+---
+
+一、系統模組架構 (System Modules)
+
+1. 使用者與權限模組 (Auth & User)
+
+
+
+功能：管理員登入、員工資料管理
+
+核心邏輯：
+
+僅允許 ADMIN 登入操作
+
+登入支援掃描槍輸入管理員碼
+
+登入後發放短效 token/session（避免永久有效）
+
+一般員工作為被掃描借用人（資料庫 user_id）
+
+2. 資產生命週期與交易模組 (Asset Lifecycle & Transactions) ←（合併後）
+
+
+
+功能：資產主檔、識別碼、配件、借還/維修/遺失/報廢交易、稽核追溯
+
+核心邏輯（購物車/單據模式）：
+
+一筆單據包含：[1 管理員] + [1 借用人] + [N 物品]
+
+單據狀態：DRAFT（刷碼中）→ POSTED（入帳）→ VOID（作廢）
+
+入帳時採用 row-level lock，避免同物品並發借出
+
+每次入帳寫入 ItemEvents，保留完整稽核軌跡（輕量 audit log）
+
+
+---
+
+二、資料模型設計 (Data Models / Schema)
+
+1. Users
+
+
+
+欄位	類型	說明
+
+id	PK	系統流水號
+employee_code	Unique	員工/識別證 QR 內容
+name	Text	姓名
+role	ENUM/Text	ADMIN / USER
+is_active	Bool	是否在職
+
+2. Items（資產主檔）
+
+
+
+欄位	類型	說明
+
+id	PK	資產流水號
+category	ENUM/Text	EQUIP / BOOK / SPECIMEN
+name	Text	Canon 5D Mark IV
+asset_no	Text	公司財產編號
+brand	Text	品牌
+model	Text	型號
+serial_no	Text	原廠序號
+location	Text	放置地點
+status	ENUM/Text	IN_STOCK / CHECKED_OUT / IN_REPAIR / LOST / SCRAPPED
+note	Text	當前狀況備註
+current_borrower_id	FK Users	目前持有人（在庫為 NULL）
+
+3. ItemIdentifiers（多碼）
+
+
+
+欄位	類型	說明
+
+id	PK	流水號
+item_id	FK Items	對應資產
+type	ENUM/Text	QR / RFID / OTHER
+value	Unique	掃描值（全系統唯一）
+is_primary	Bool	主要掃描碼
+
+4. ItemAccessoryTemplates（應附配件）
+
+
+
+欄位	類型	說明
+
+id	PK	流水號
+item_id	FK Items	對應資產
+name	Text	配件名稱（電池/充電器）
+qty_expected	Int	預期數量
+
+5. Documents（單據頭）
+
+
+
+欄位	類型	說明
+
+id	PK	單號
+created_at	DateTime	建立時間
+posted_at	DateTime	入帳時間（POSTED 才有）
+admin_id	FK Users	操作管理員
+user_id	FK Users	借用人
+doc_type	ENUM/Text	BORROW / RETURN / REPAIR_OUT / REPAIR_IN / LOST / SCRAP
+status	ENUM/Text	DRAFT / POSTED / VOID
+
+6. DocumentLines（單據身）
+
+
+
+欄位	類型	說明
+
+id	PK	流水號
+document_id	FK Documents	單據頭
+item_id	FK Items	資產
+condition_snapshot	Text	正常/損壞/缺件…
+note	Text	當下備註
+
+7. DocumentLineAccessoryChecks（當次配件檢核）
+
+
+
+欄位	類型	說明
+
+id	PK	流水號
+document_line_id	FK DocumentLines	對應該行
+accessory_name	Text	電池/充電器…
+qty_missing	Int	缺少數量
+note	Text	缺件說明
+
+8. ItemEvents（稽核事件）
+
+
+
+欄位	類型	說明
+
+id	PK	流水號
+occurred_at	DateTime	發生時間
+admin_id	FK Users	管理員
+document_id	FK Documents	來源單據
+item_id	FK Items	資產
+from_status	ENUM/Text	前狀態
+to_status	ENUM/Text	後狀態
+from_holder_id	FK Users	前持有人
+to_holder_id	FK Users	後持有人
+condition_snapshot	Text	當下狀況
+note	Text	當下備註
+
+
+---
+
+三、核心作業流程 (Workflows)
+
+流程 A：管理員登入
+
+1. 顯示「請掃描管理員識別證登入」
+
+
+2. 掃描管理員碼 → 後端驗證 ADMIN → 發 token/session
+
+
+3. 權限不足 → 警告提示
+
+
+
+流程 B：借出（BORROW）
+
+1. 掃借用人碼 → 建立 document(DRAFT, BORROW)
+
+
+2. 連掃物品 → 每掃一個就新增 document_line(DRAFT)
+
+
+3. 掃到物品時：顯示「配件提示」並允許記錄缺件
+
+
+4. 點「確認借出」→ 後端 DB 交易入帳：
+
+
+
+鎖定 items rows（FOR UPDATE/NO KEY UPDATE）
+
+檢查必須 IN_STOCK
+
+items.status → CHECKED_OUT；current_borrower_id → 借用人
+
+documents → POSTED；寫入 item_events
+
+流程 C：歸還（RETURN）
+
+1. 直接掃物品碼 → 顯示物品 + 目前借用人
+
+
+2. 若損壞/缺件：在該行選擇 condition + note（必要時勾「送修」）
+
+
+3. 點「確認歸還」→ 後端入帳：
+
+
+
+正常：items.status → IN_STOCK；borrower 清空
+
+送修：items.status → IN_REPAIR；borrower 清空
+
+寫 item_events
+
+
+---
+
+四、開發優先順序（Roadmap：避免做一半返工）
+
+Phase 1：Schema + Migration（含 identifiers / documents / events）
+
+Phase 2：掃碼查詢 API（identifier → item 詳細）
+
+Phase 3：單據草稿 API（建立 DRAFT、加 line、移除 line）
+
+Phase 4：入帳 API（POST borrow/return：含 row lock）
+
+Phase 5：前端掃描槍 UX（focus 固定、快速輸入辨識）
+
+Phase 6：報表/追溯（從 item_events 直接查）
+
+
+---
+
+參考來源與連結（本次使用）
+
+FastAPI OAuth2 + JWT（官方）：https://fastapi.tiangolo.com/tutorial/security/oauth2-jwt/  16
+FastAPI Security（官方）：https://fastapi.tiangolo.com/tutorial/security/  17
+OWASP JWT Cheat Sheet：https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html  18
+PostgreSQL SELECT locking clause（官方）：https://www.postgresql.org/docs/current/sql-select.html  19
+PostgreSQL Explicit Locking（官方）：https://www.postgresql.org/docs/current/explicit-locking.html  20
+SQLAlchemy with_for_update（官方）：https://docs.sqlalchemy.org/20/core/selectable.html  21
+SQLAlchemy select-for-update 範例討論（SO）：https://stackoverflow.com/questions/10081121/sqlalchemy-select-for-update-example  22
+Barcode scanner 輸入辨識（SO）：https://stackoverflow.com/questions/11290898/detect-when-input-box-filled-by-keyboard-and-when-by-barcode-scanner  23
+掃描需要 focus（keyboard wedge）：https://community.thinkwisesoftware.com/ideas/barcode-scanning-without-needing-focus-to-a-field-5437  24
+ENUM vs lookup/check 的取捨（Cybertec）：https://www.cybertec-postgresql.com/en/lookup-table-or-enum-type/  25
+Event sourcing vs audit log（Kurrent）：https://www.kurrent.io/blog/event-sourcing-audit  26
+
+
+---
+
+Complete Commands
+
+1) PostgreSQL (Docker)
+
+mkdir -p equip-system && cd equip-system
+cat > docker-compose.yml <<'YAML'
+services:
+db:
+image: postgres:16
+environment:
+POSTGRES_USER: app
+POSTGRES_PASSWORD: app
+POSTGRES_DB: equip
+ports:
+- "5432:5432"
+volumes:
+- pgdata:/var/lib/postgresql/data
+volumes:
+pgdata:
+YAML
+docker compose up -d
+
+2) FastAPI + SQLAlchemy + Alembic
+
+python -m venv .venv
+
+Windows PowerShell:
+
+..venv\Scripts\Activate.ps1
+
+macOS/Linux:
+
+source .venv/bin/activate
+
+pip install -U pip
+pip install fastapi "uvicorn[standard]" sqlalchemy alembic psycopg[binary] pydantic-settings python-jose[cryptography] passlib[bcrypt]
+
+3) Alembic 初始化
+
+alembic init migrations
+
+4) 連線測試（有裝 psql 的話）
+
+psql "postgresql://app:app@localhost:5432/equip" -c "SELECT version();"
+
+如果你接下來要我「直接把上述升級版 schema 變成 Alembic migration + SQLAlchemy models + FastAPI routes（含入帳時 with_for_update 鎖定範例）」我可以一次給你可貼上就能跑的專案骨架。
+
+你的這份 Models 「基本可用」（能 create_all()、能表達主要關聯），但若目標是 PostgreSQL 正式上線 + 多人並發操作 + 可稽核，目前還不算「企業級合格」。主要需要補強的點如下（都是實務上會踩坑的）：
+
+
+---
+
+需要修改的關鍵原因（客觀）
+
+1. 時間欄位：datetime.now 會產生「本機時區的 naïve datetime」
+
+
+
+你用 default=datetime.now 會把 伺服器本機時間（且通常是 naïve datetime）寫入 DB；跨主機或跨時區時容易出事。
+
+SQLAlchemy 支援 DateTime(timezone=True) 來存取時區 aware datetime；但 SQLite 對 timezone 行為並不可靠，與 PostgreSQL 會有差異。
+
+✅ 建議：
+
+欄位型別用 DateTime(timezone=True)
+
+created_at / occurred_at 用 DB server 端 server_default=func.now()（一致性較好）
+
+如需要在 Python 物件建立當下就有值，再加 default=lambda: datetime.now(timezone.utc)
+
+
+---
+
+2. SQLite 測試：外鍵預設不生效
+
+
+
+你用 sqlite:///:memory: 測試時，如果不開 PRAGMA foreign_keys=ON，外鍵與 ON DELETE 行為很多都不會被強制，會讓你誤以為資料一致性沒問題。SQLAlchemy 官方 SQLite dialect 也明確指出這點，建議用 event 在每條連線啟用。
+
+
+---
+
+3. ItemIdentifier.is_primary 預設 True 不合理 + 缺「同一資產只能有一個 primary」
+
+
+
+目前 is_primary = default=True，代表每個新 identifier 都會變 primary，實務上一定會壞。
+
+✅ 建議：
+
+is_primary 改為 default=False
+
+PostgreSQL 上用 partial unique index 強制「每個 item 最多一筆 is_primary=true」
+PostgreSQL 官方對 partial index 有定義；SQLAlchemy 也支援 postgresql_where 來做 partial unique index。
+
+
+---
+
+4. 缺少資料一致性約束（CheckConstraint / UniqueConstraint）
+
+
+
+你目前缺幾個會大幅降低資料髒掉的約束：
+
+Items：status=CHECKED_OUT 時 current_borrower_id 必須 NOT NULL，反之亦然（避免「狀態借出但沒借用人」或「在庫卻還掛著借用人」）
+
+Documents：status=POSTED 時 posted_at 必須 NOT NULL；且入帳時最好要求 client_request_id（防止重送/重複入帳）
+
+DocumentLines：同一張單不應該出現同一個 item 兩次 → (document_id, item_id) unique
+
+qty：qty_expected >= 1、qty_missing >= 0
+
+SQLAlchemy 對 CHECK constraint 的用法官方有說明。
+
+
+---
+
+5. Enum：建議明確命名 + values_callable（更利於 migrations 與一致性）
+
+
+
+你現在 Enum(RoleEnum) 沒指定 name；在 Alembic/migration 或多環境時比較麻煩。
+另外 SQLAlchemy 允許 values_callable 來明確指定存 .value（避免未來 enum name/value 不一致時踩坑）。
+
+
+---
+
+6. 建議加入 Alembic 命名慣例（避免 migration 亂掉）
+
+
+
+這是 Alembic 官方強烈建議的做法：在 MetaData(naming_convention=...) 設定 constraint/index 命名規則，讓 autogenerate 更穩。
+
+
+---
+
+✅ 完整修改版（可直接取代你原檔案）
+
+> 目標：保持你原本寫法（Column/relationship），但把「時區、SQLite FK、約束、partial unique index、idempotency、命名慣例」一次補齊。
+
+
+
+import enum
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+create_engine,
+Column,
+Integer,
+String,
+Boolean,
+DateTime,
+ForeignKey,
+Text,
+Enum as SAEnum,
+CheckConstraint,
+UniqueConstraint,
+Index,
+MetaData,
+event,
+func,
+)
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import declarative_base, relationship
+
+==========================================
+
+0. Alembic/DB constraint 命名慣例（強烈建議）
+
+參考 Alembic 官方 naming convention
+
+==========================================
+
+NAMING_CONVENTION = {
+"ix": "ix_%(table_name)s_%(column_0_name)s",
+"uq": "uq_%(table_name)s_%(column_0_name)s",
+"ck": "ck_%(table_name)s_%(constraint_name)s",
+"fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+"pk": "pk_%(table_name)s",
+}
+metadata_obj = MetaData(naming_convention=NAMING_CONVENTION)
+Base = declarative_base(metadata=metadata_obj)
+
+def utcnow():
+"""UTC-aware now (Python side default)"""
+return datetime.now(timezone.utc)
+
+def SAEnumStrict(enum_cls: type[enum.Enum], name: str) -> SAEnum:
+"""
+- 指定 name：利於 migrations/一致性
+- values_callable：明確存 enum.value（避免未來 name/value 不一致）
+- validate_strings：避免寫入不合法字串
+"""
+return SAEnum(
+enum_cls,
+name=name,
+native_enum=True,          # PostgreSQL 會用 native enum；SQLite 會 fallback 成 CHECK
+create_constraint=True,    # 非 native enum 的 dialect 會建立 CHECK
+validate_strings=True,
+values_callable=lambda x: [e.value for e in x],
+)
+
+==========================================
+
+1. 定義 Enums
+
+==========================================
+
+class RoleEnum(enum.Enum):
+ADMIN = "ADMIN"
+USER = "USER"
+
+class ItemCategoryEnum(enum.Enum):
+EQUIP = "EQUIP"
+BOOK = "BOOK"
+SPECIMEN = "SPECIMEN"
+
+class ItemStatusEnum(enum.Enum):
+IN_STOCK = "IN_STOCK"
+CHECKED_OUT = "CHECKED_OUT"
+IN_REPAIR = "IN_REPAIR"
+LOST = "LOST"
+SCRAPPED = "SCRAPPED"
+
+class IdentifierTypeEnum(enum.Enum):
+QR = "QR"
+RFID = "RFID"
+OTHER = "OTHER"
+
+class DocTypeEnum(enum.Enum):
+BORROW = "BORROW"
+RETURN = "RETURN"
+REPAIR_OUT = "REPAIR_OUT"
+REPAIR_IN = "REPAIR_IN"
+LOST = "LOST"
+SCRAP = "SCRAP"
+
+class DocStatusEnum(enum.Enum):
+DRAFT = "DRAFT"
+POSTED = "POSTED"
+VOID = "VOID"
+
+==========================================
+
+2. Models
+
+==========================================
+
+class User(Base):
+tablename = "users"
+
+id = Column(Integer, primary_key=True)  
+employee_code = Column(String, unique=True, index=True, nullable=False)  
+name = Column(String, nullable=False)  
+role = Column(SAEnumStrict(RoleEnum, "role_enum"), default=RoleEnum.USER, nullable=False)  
+is_active = Column(Boolean, default=True, nullable=False)  
+
+# 反向關聯（可選但建議，方便查詢）  
+borrowed_items = relationship(  
+    "Item",  
+    back_populates="borrower",  
+    foreign_keys="Item.current_borrower_id",  
+)  
+admin_documents = relationship(  
+    "Document",  
+    back_populates="admin",  
+    foreign_keys="Document.admin_id",  
+)  
+user_documents = relationship(  
+    "Document",  
+    back_populates="user",  
+    foreign_keys="Document.user_id",  
+)
+
+class Item(Base):
+tablename = "items"
+
+id = Column(Integer, primary_key=True)  
+category = Column(SAEnumStrict(ItemCategoryEnum, "item_category_enum"), nullable=False)  
+name = Column(String, nullable=False)  
+asset_no = Column(String, nullable=True)  
+brand = Column(String, nullable=True)  
+model = Column(String, nullable=True)  
+serial_no = Column(String, nullable=True)  
+location = Column(String, nullable=True)  
+
+status = Column(  
+    SAEnumStrict(ItemStatusEnum, "item_status_enum"),  
+    default=ItemStatusEnum.IN_STOCK,  
+    nullable=False,  
+    index=True,  
+)  
+note = Column(Text, nullable=True)  
+
+current_borrower_id = Column(  
+    Integer,  
+    ForeignKey("users.id", ondelete="SET NULL"),  
+    nullable=True,  
+    index=True,  
+)  
+
+__table_args__ = (  
+    # status=CHECKED_OUT <=> current_borrower_id NOT NULL  
+    CheckConstraint(  
+        "((status = 'CHECKED_OUT') = (current_borrower_id IS NOT NULL))",  
+        name="borrower_consistency",  
+    ),  
+)  
+
+borrower = relationship(  
+    "User",  
+    back_populates="borrowed_items",  
+    foreign_keys=[current_borrower_id],  
+)  
+identifiers = relationship(  
+    "ItemIdentifier",  
+    back_populates="item",  
+    cascade="all, delete-orphan",  
+    passive_deletes=True,  
+)  
+accessory_templates = relationship(  
+    "ItemAccessoryTemplate",  
+    back_populates="item",  
+    cascade="all, delete-orphan",  
+    passive_deletes=True,  
+)  
+events = relationship(  
+    "ItemEvent",  
+    back_populates="item",  
+    cascade="all, delete-orphan",  
+    passive_deletes=True,  
+)
+
+class ItemIdentifier(Base):
+"""支援多碼管理 (QR, RFID, 舊標籤)"""
+tablename = "item_identifiers"
+
+id = Column(Integer, primary_key=True)  
+item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False, index=True)  
+type = Column(SAEnumStrict(IdentifierTypeEnum, "identifier_type_enum"), nullable=False)  
+value = Column(String, unique=True, index=True, nullable=False)  
+
+# 重要：預設不應該是 True（否則每個 identifier 都變 primary）  
+is_primary = Column(Boolean, default=False, nullable=False)  
+
+__table_args__ = (  
+    # PostgreSQL：每個 item 最多一個 primary identifier（partial unique index）  
+    # SQLite 會忽略 postgresql_where；正式環境用 PostgreSQL 才能強制此條件  
+    Index(  
+        "uq_item_identifiers_primary_per_item",  
+        "item_id",  
+        unique=True,  
+        postgresql_where=(is_primary.is_(True)),  
+    ),  
+)  
+
+item = relationship("Item", back_populates="identifiers")
+
+class ItemAccessoryTemplate(Base):
+"""資產應附配件定義 (例如: 電池 x2, 鏡頭蓋 x1)"""
+tablename = "item_accessory_templates"
+
+id = Column(Integer, primary_key=True)  
+item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False, index=True)  
+name = Column(String, nullable=False)  
+qty_expected = Column(Integer, default=1, nullable=False)  
+
+__table_args__ = (  
+    UniqueConstraint("item_id", "name", name="item_accessory_unique_name"),  
+    CheckConstraint("qty_expected >= 1", name="qty_expected_gte_1"),  
+)  
+
+item = relationship("Item", back_populates="accessory_templates")
+
+class Document(Base):
+"""單據頭 (交易 Session)"""
+tablename = "documents"
+
+id = Column(Integer, primary_key=True)  
+
+created_at = Column(  
+    DateTime(timezone=True),  
+    default=utcnow,                 # Python side  
+    server_default=func.now(),      # DB side  
+    nullable=False,  
+    index=True,  
+)  
+posted_at = Column(DateTime(timezone=True), nullable=True, index=True)  
+
+admin_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)  
+
+# user_id：對 BORROW/RETURN/REPAIR_* 通常必要，但對 LOST/SCRAP 可允許 NULL（看你規格）  
+user_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True, index=True)  
+
+doc_type = Column(SAEnumStrict(DocTypeEnum, "doc_type_enum"), nullable=False, index=True)  
+status = Column(SAEnumStrict(DocStatusEnum, "doc_status_enum"), default=DocStatusEnum.DRAFT, nullable=False, index=True)  
+
+# 防止重送/重複入帳（建議由前端/後端產生 UUID 字串）  
+client_request_id = Column(String(36), unique=True, nullable=True, index=True)  
+
+__table_args__ = (  
+    # POSTED <=> posted_at NOT NULL  
+    CheckConstraint(  
+        "((status = 'POSTED') = (posted_at IS NOT NULL))",  
+        name="posted_at_required_for_posted",  
+    ),  
+    # POSTED 時建議一定要有 client_request_id（防止網路重送造成重複入帳）  
+    CheckConstraint(  
+        "((status != 'POSTED') OR (client_request_id IS NOT NULL))",  
+        name="request_id_required_on_post",  
+    ),  
+    # LOST/SCRAP 可允許 user_id NULL；其他類型要求 user_id NOT NULL  
+    CheckConstraint(  
+        "((doc_type IN ('LOST','SCRAP')) OR (user_id IS NOT NULL))",  
+        name="user_required_except_lost_scrap",  
+    ),  
+)  
+
+admin = relationship("User", back_populates="admin_documents", foreign_keys=[admin_id])  
+user = relationship("User", back_populates="user_documents", foreign_keys=[user_id])  
+lines = relationship(  
+    "DocumentLine",  
+    back_populates="document",  
+    cascade="all, delete-orphan",  
+    passive_deletes=True,  
+)
+
+class DocumentLine(Base):
+"""單據身 (交易明細)"""
+tablename = "document_lines"
+
+id = Column(Integer, primary_key=True)  
+document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)  
+item_id = Column(Integer, ForeignKey("items.id", ondelete="RESTRICT"), nullable=False, index=True)  
+
+condition_snapshot = Column(String, nullable=True)  
+note = Column(Text, nullable=True)  
+
+__table_args__ = (  
+    # 同一張單，不應該同一物品出現兩次（避免掃到重複入車）  
+    UniqueConstraint("document_id", "item_id", name="document_line_unique_item"),  
+)  
+
+document = relationship("Document", back_populates="lines")  
+item = relationship("Item")  
+accessory_checks = relationship(  
+    "DocumentLineAccessoryCheck",  
+    back_populates="line",  
+    cascade="all, delete-orphan",  
+    passive_deletes=True,  
+)
+
+class DocumentLineAccessoryCheck(Base):
+"""當次配件檢核結果 (記錄缺件)"""
+tablename = "document_line_accessory_checks"
+
+id = Column(Integer, primary_key=True)  
+document_line_id = Column(Integer, ForeignKey("document_lines.id", ondelete="CASCADE"), nullable=False, index=True)  
+accessory_name = Column(String, nullable=False)  
+qty_missing = Column(Integer, default=0, nullable=False)  
+note = Column(Text, nullable=True)  
+
+__table_args__ = (  
+    UniqueConstraint("document_line_id", "accessory_name", name="line_accessory_unique_name"),  
+    CheckConstraint("qty_missing >= 0", name="qty_missing_gte_0"),  
+)  
+
+line = relationship("DocumentLine", back_populates="accessory_checks")
+
+class ItemEvent(Base):
+"""稽核事件 (記錄所有狀態變更)"""
+tablename = "item_events"
+
+id = Column(Integer, primary_key=True)  
+
+occurred_at = Column(  
+    DateTime(timezone=True),  
+    default=utcnow,  
+    server_default=func.now(),  
+    nullable=False,  
+    index=True,  
+)  
+
+admin_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)  
+document_id = Column(Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True)  
+item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False, index=True)  
+
+from_status = Column(SAEnumStrict(ItemStatusEnum, "item_status_enum"), nullable=True)  
+to_status = Column(SAEnumStrict(ItemStatusEnum, "item_status_enum"), nullable=False)  
+
+from_holder_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)  
+to_holder_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)  
+
+condition_snapshot = Column(String, nullable=True)  
+note = Column(Text, nullable=True)  
+
+admin = relationship("User", foreign_keys=[admin_id])  
+document = relationship("Document", foreign_keys=[document_id])  
+item = relationship("Item", back_populates="events", foreign_keys=[item_id])  
+from_holder = relationship("User", foreign_keys=[from_holder_id])  
+to_holder = relationship("User", foreign_keys=[to_holder_id])
+
+==========================================
+
+3) SQLite 外鍵啟用（測試必備）
+
+SQLite 預設不強制外鍵，需要 PRAGMA foreign_keys=ON
+
+==========================================
+
+@event.listens_for(Engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, connection_record):
+# 只對 sqlite3 生效
+if dbapi_connection.class.module.startswith("sqlite3"):
+cursor = dbapi_connection.cursor()
+cursor.execute("PRAGMA foreign_keys=ON")
+cursor.close()
+
+==========================================
+
+4) 初始化測試
+
+==========================================
+
+if name == "main":
+# 測試用 SQLite（注意：timezone/enum/partial index 行為與 PostgreSQL 不完全相同）
+engine = create_engine("sqlite:///:memory:", echo=False)
+
+Base.metadata.create_all(engine)  
+print("✅ 8 張資料表建置成功（含 constraint/index）。")  
+
+# 正式環境建議用 PostgreSQL，例如：  
+# engine = create_engine("postgresql+psycopg://app:app@localhost:5432/equip", echo=False)
+
+
+---
+
+你原碼「是否合格」的判斷
+
+MVP / 練習：合格（能跑、能建立表、能表達大部分關係）
+
+正式上線：不合格（缺並發/一致性保護的核心約束、is_primary 會壞、SQLite 測試會誤判外鍵、時間欄位容易出事）
+
+上面這份修改版把這些問題都補齊，且仍保留你原本的結構與可讀性。
+
+
+---
+
+Complete Commands
+
+建議使用 PostgreSQL 做開發/測試（避免 SQLite 與 PG 行為差異）
+
+mkdir -p equip-system && cd equip-system
+cat > docker-compose.yml <<'YAML'
+services:
+db:
+image: postgres:16
+environment:
+POSTGRES_USER: app
+POSTGRES_PASSWORD: app
+POSTGRES_DB: equip
+ports:
+- "5432:5432"
+volumes:
+- pgdata:/var/lib/postgresql/data
+volumes:
+pgdata:
+YAML
+docker compose up -d
+
+安裝依賴（psycopg3）
+
+python -m venv .venv
+
+Windows PowerShell: ..venv\Scripts\Activate.ps1
+
+macOS/Linux: source .venv/bin/activate
+
+pip install -U pip
+pip install "sqlalchemy>=2.0" "psycopg[binary]" alembic
+
+執行你 models 檔案（假設檔名 models.py）
+
+python models.py
